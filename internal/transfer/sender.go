@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +21,7 @@ import (
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
 
+// Send hashes the file, posts the offer, and uploads on approval.
 func Send(
 	ctx context.Context,
 	client *http.Client,
@@ -35,6 +38,7 @@ func Send(
 		return errors.New("cannot send a directory")
 	}
 
+	// 1. Hash the file
 	f, err := os.Open(filePath)
 	if err != nil {
 		return fmt.Errorf("open file: %w", err)
@@ -51,54 +55,79 @@ func Send(
 		return fmt.Errorf("seek file: %w", err)
 	}
 
-	baseURL := "https://" + net.JoinHostPort(peer.IP, fmt.Sprintf("%d", peer.Port))
+	addr := net.JoinHostPort(peer.IP, fmt.Sprintf("%d", peer.Port))
+	baseURL := "https://" + addr
 
-	var ekm []byte
-	if transport, ok := client.Transport.(*http.Transport); ok && transport.TLSClientConfig != nil {
-		clonedTransport := transport.Clone()
-		origVerify := clonedTransport.TLSClientConfig.VerifyPeerCertificate
-		clonedTransport.TLSClientConfig.VerifyPeerCertificate = nil
-
-		clonedTransport.TLSClientConfig.VerifyConnection = func(cs tls.ConnectionState) error {
-			if origVerify != nil {
-				rawCerts := make([][]byte, len(cs.PeerCertificates))
-				for i, c := range cs.PeerCertificates {
-					rawCerts[i] = c.Raw
-				}
-				if err := origVerify(rawCerts, nil); err != nil {
-					return err
-				}
+	// 2. Establish a pinned TLS connection first so the handshake completes
+	//    and ExportKeyingMaterial is safe to call.
+	tlsCfg := &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) == 0 {
+				return errors.New("no peer certificates presented")
 			}
-			var err error
-			ekm, err = cs.ExportKeyingMaterial("file-transfer-pin", nil, 32)
-			return err
-		}
-		client = &http.Client{
-			Transport: clonedTransport,
-			Timeout:   client.Timeout,
-		}
+			sum := sha256.Sum256(rawCerts[0])
+			actualFP := hex.EncodeToString(sum[:])
+			if subtle.ConstantTimeCompare([]byte(actualFP), []byte(peer.FingerPrint)) != 1 {
+				return errors.New("certificate fingerprint mismatch")
+			}
+			return nil
+		},
 	}
 
+	var dialer tls.Dialer
+	dialer.Config = tlsCfg
+
+	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("dial peer: %w", err)
+	}
+	tlsConn := rawConn.(*tls.Conn)
+
+	// Handshake is complete now—extract EKM safely
+	cs := tlsConn.ConnectionState()
+	ekm, err := cs.ExportKeyingMaterial("file-transfer-pin", nil, 32)
+	if err != nil {
+		_ = tlsConn.Close()
+		return fmt.Errorf("export keying material: %w", err)
+	}
+
+	// Reuse this exact established TLS connection for the /offer request
+	usedInitialConn := false
+	pinnedClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: tlsCfg,
+			DialTLSContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				if !usedInitialConn {
+					usedInitialConn = true
+					return tlsConn, nil
+				}
+				return dialer.DialContext(ctx, network, address)
+			},
+		},
+	}
+
+	// 3. Build and send POST /offer with EKM-bound PIN proof
 	offer := protocol.TransferOffer{
 		Filename: filepath.Base(filePath),
 		Size:     info.Size(),
 		SHA256:   digest,
 	}
+	offer.Proof = crypto.ComputeProof(pin, ekm, offer)
 
-	client.Transport = &proofRoundTripper{
-		base:  client.Transport,
-		pin:   pin,
-		offer: &offer,
-		ekm:   &ekm,
+	bodyBytes, err := json.Marshal(offer)
+	if err != nil {
+		return fmt.Errorf("marshal offer: %w", err)
 	}
 
-	offerReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/offer", nil)
+	offerReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/offer", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return fmt.Errorf("build offer request: %w", err)
 	}
 	offerReq.Header.Set("Content-Type", "application/json")
 
-	offerResp, err := client.Do(offerReq)
+	offerResp, err := pinnedClient.Do(offerReq)
 	if err != nil {
 		return fmt.Errorf("send offer: %w", err)
 	}
@@ -116,6 +145,7 @@ func Send(
 		return fmt.Errorf("offer rejected (status %d)", offerResp.StatusCode)
 	}
 
+	// 4. POST /upload with ProgressReader and explicit ContentLength
 	progressBody := NewProgressReader(f, info.Size(), onProgress)
 	uploadReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/upload", progressBody)
 	if err != nil {
@@ -125,7 +155,7 @@ func Send(
 	uploadReq.Header.Set("Content-Type", "application/octet-stream")
 	uploadReq.ContentLength = info.Size()
 
-	uploadResp, err := client.Do(uploadReq)
+	uploadResp, err := pinnedClient.Do(uploadReq)
 	if err != nil {
 		return fmt.Errorf("upload file: %w", err)
 	}
@@ -138,42 +168,3 @@ func Send(
 
 	return nil
 }
-
-type proofRoundTripper struct {
-	base  http.RoundTripper
-	pin   string
-	offer *protocol.TransferOffer
-	ekm   *[]byte
-}
-
-func (rt *proofRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Path == "/offer" {
-		req.Body = &lazyOfferBody{
-			pin:   rt.pin,
-			offer: rt.offer,
-			ekm:   rt.ekm,
-		}
-	}
-	return rt.base.RoundTrip(req)
-}
-
-type lazyOfferBody struct {
-	pin    string
-	offer  *protocol.TransferOffer
-	ekm    *[]byte
-	reader *bytes.Reader
-}
-
-func (b *lazyOfferBody) Read(p []byte) (int, error) {
-	if b.reader == nil {
-		b.offer.Proof = crypto.ComputeProof(b.pin, *b.ekm, *b.offer)
-		raw, err := json.Marshal(b.offer)
-		if err != nil {
-			return 0, err
-		}
-		b.reader = bytes.NewReader(raw)
-	}
-	return b.reader.Read(p)
-}
-
-func (b *lazyOfferBody) Close() error { return nil }
