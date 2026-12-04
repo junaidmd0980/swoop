@@ -15,7 +15,7 @@ type TransferOffer struct {
 }
 
 type OfferResponse struct {
-	Accepted bool   `json:"accpected"`
+	Accepted bool   `json:"accepted"`
 	Token    string `json:"token,omitempty"`
 	Error    string `json:"error,omitempty"`
 }

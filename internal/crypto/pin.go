@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"strconv"
 
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
@@ -32,6 +33,9 @@ func GenerateToken() (string, error) {
 func ComputeProof(pin string, ekm []byte, offer protocol.TransferOffer) string {
 	mac := hmac.New(sha256.New, []byte(pin))
 	mac.Write(ekm)
+	mac.Write([]byte(offer.Filename))
+	mac.Write([]byte(strconv.FormatInt(offer.Size, 10)))
+	mac.Write([]byte(offer.SHA256))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
