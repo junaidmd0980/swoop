@@ -21,7 +21,6 @@ import (
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
 
-// Send hashes the file, posts the offer, and uploads on approval.
 func Send(
 	ctx context.Context,
 	client *http.Client,
@@ -38,7 +37,6 @@ func Send(
 		return errors.New("cannot send a directory")
 	}
 
-	// 1. Hash the file
 	f, err := os.Open(filePath)
 	if err != nil {
 		return fmt.Errorf("open file: %w", err)
@@ -58,8 +56,6 @@ func Send(
 	addr := net.JoinHostPort(peer.IP, fmt.Sprintf("%d", peer.Port))
 	baseURL := "https://" + addr
 
-	// 2. Establish a pinned TLS connection first so the handshake completes
-	//    and ExportKeyingMaterial is safe to call.
 	tlsCfg := &tls.Config{
 		InsecureSkipVerify: true,
 		MinVersion:         tls.VersionTLS13,
@@ -85,7 +81,6 @@ func Send(
 	}
 	tlsConn := rawConn.(*tls.Conn)
 
-	// Handshake is complete now—extract EKM safely
 	cs := tlsConn.ConnectionState()
 	ekm, err := cs.ExportKeyingMaterial("file-transfer-pin", nil, 32)
 	if err != nil {
@@ -93,7 +88,6 @@ func Send(
 		return fmt.Errorf("export keying material: %w", err)
 	}
 
-	// Reuse this exact established TLS connection for the /offer request
 	usedInitialConn := false
 	pinnedClient := &http.Client{
 		Transport: &http.Transport{
@@ -108,7 +102,6 @@ func Send(
 		},
 	}
 
-	// 3. Build and send POST /offer with EKM-bound PIN proof
 	offer := protocol.TransferOffer{
 		Filename: filepath.Base(filePath),
 		Size:     info.Size(),
@@ -145,7 +138,6 @@ func Send(
 		return fmt.Errorf("offer rejected (status %d)", offerResp.StatusCode)
 	}
 
-	// 4. POST /upload with ProgressReader and explicit ContentLength
 	progressBody := NewProgressReader(f, info.Size(), onProgress)
 	uploadReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/upload", progressBody)
 	if err != nil {

@@ -37,12 +37,13 @@ func run(ctx context.Context) error {
 	filePath := flag.String("file", "", "path to file to send (send mode)")
 	addr := flag.String("addr", "", "manual receiver address host:port (skips mDNS discovery)")
 	fp := flag.String("fp", "", "manual receiver SHA-256 certificate fingerprint (required with -addr)")
-	timeout := flag.Duration("timeout", 3*time.Second, "mDNS discovery timeout (send mode)")
+	timeout := flag.Duration("timeout", 5*time.Second, "mDNS discovery timeout (send mode)")
+	keepOpen := flag.Bool("keep-open", false, "receive mode: keep listening after a transfer completes")
 	flag.Parse()
 
 	switch *mode {
 	case "receive":
-		return runReceive(ctx, *port, *outDir)
+		return runReceive(ctx, *port, *outDir, *keepOpen)
 	case "send":
 		return runSend(ctx, *filePath, *addr, *fp, *timeout)
 	default:
@@ -51,7 +52,10 @@ func run(ctx context.Context) error {
 	}
 }
 
-func runReceive(ctx context.Context, port int, outDir string) error {
+func runReceive(ctx context.Context, port int, outDir string, keepOpen bool) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
@@ -73,15 +77,34 @@ func runReceive(ctx context.Context, port int, outDir string) error {
 
 	fmt.Printf("Swoop receiver ready on port %d\n", port)
 	fmt.Printf("  Fingerprint: %s\n", fingerprint)
-	fmt.Printf("  PIN:         %s\n\n", pin)
+	fmt.Printf("  PIN:         %s\n", pin)
+	for _, ip := range discovery.LocalIPv4s() {
+		fmt.Printf("  Manual:      swoop -mode=send -file=<path> -addr=%s:%d -fp=%s\n", ip, port, fingerprint)
+	}
+	fmt.Println()
 
 	shutdownMDNS, err := discovery.Advertise(port, fingerprint)
 	if err != nil {
-		return fmt.Errorf("start mDNS advertisement: %w", err)
+		fmt.Fprintf(os.Stderr, "warning: mDNS disabled (%v); use -addr/-fp to connect\n", err)
+	} else {
+		defer shutdownMDNS()
 	}
-	defer shutdownMDNS()
 
 	receiver := transfer.NewReceiver(outDir, pin, ui.ConfirmIncoming)
+
+	receiver.OnSaved = func(path string, size int64) {
+		fmt.Printf("\n[OK] Received and verified: %s (%s)\n", path, ui.FormatBytes(size))
+		if keepOpen {
+			fmt.Println("Waiting for the next transfer... (Ctrl+C to quit)")
+			return
+		}
+		fmt.Println("Done. Exiting.")
+		cancel()
+	}
+	receiver.OnFailed = func(reason string) {
+		fmt.Printf("\n[FAILED] Transfer failed: %s\n", reason)
+	}
+
 	return receiver.Serve(ctx, port, tlsCfg)
 }
 
@@ -117,7 +140,8 @@ func runSend(ctx context.Context, filePath, addr, fp string, timeout time.Durati
 			return fmt.Errorf("discover peers: %w", err)
 		}
 		if len(peers) == 0 {
-			return errors.New("no peers found on local network")
+			return errors.New("no peers found; check that both devices are on the same Wi-Fi, " +
+				"the firewall allows swoop (UDP 5353, TCP 8443), then retry or use -addr and -fp")
 		}
 
 		chosen, err := ui.ChoosePeer(peers)

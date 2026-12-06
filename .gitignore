@@ -1,0 +1,17 @@
+# Built binaries
+swoop
+swoop.exe
+swoop-*
+*.exe
+*.exe~
+
+# Files received while testing
+received/
+downloads/
+*.part
+
+# Go build and test output
+*.test
+*.out
+coverage.*
+vendor/

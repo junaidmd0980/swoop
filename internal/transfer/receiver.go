@@ -27,10 +27,12 @@ type pending struct {
 }
 
 type Receiver struct {
-	outDir  string
-	pin     string
-	consent ConsentFunc
-	limiter *RateLimiter
+	outDir   string
+	pin      string
+	consent  ConsentFunc
+	limiter  *RateLimiter
+	OnSaved  func(path string, size int64)
+	OnFailed func(reason string)
 
 	mu     sync.Mutex
 	tokens map[string]pending
@@ -51,6 +53,13 @@ func (r *Receiver) Handler() http.Handler {
 	mux.HandleFunc("POST /offer", r.handleOffer)
 	mux.HandleFunc("POST /upload", r.handleUpload)
 	return mux
+}
+
+func (r *Receiver) fail(w http.ResponseWriter, msg string, code int) {
+	http.Error(w, msg, code)
+	if r.OnFailed != nil {
+		r.OnFailed(msg)
+	}
 }
 
 func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
@@ -89,6 +98,7 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 
 	if !crypto.VerifyProof(r.pin, ekm, offer, offer.Proof) {
 		r.limiter.RecordFailure(ip)
+		fmt.Printf("\n[WARN] Rejected offer from %s: invalid PIN\n", req.RemoteAddr)
 		writeJSON(w, http.StatusUnauthorized, protocol.OfferResponse{
 			Error: "invalid PIN",
 		})
@@ -112,6 +122,7 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if r.consent != nil && !r.consent(offer, req.RemoteAddr) {
+		fmt.Println("Transfer rejected.")
 		writeJSON(w, http.StatusOK, protocol.OfferResponse{
 			Accepted: false,
 			Error:    "transfer rejected by user",
@@ -140,6 +151,7 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 	}
 	r.mu.Unlock()
 
+	fmt.Println("Accepted. Receiving...")
 	writeJSON(w, http.StatusOK, protocol.OfferResponse{
 		Accepted: true,
 		Token:    token,
@@ -147,7 +159,7 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
-	token := req.Header.Get("X-Transfer-token")
+	token := req.Header.Get("X-Transfer-Token")
 	if token == "" {
 		http.Error(w, "missing transfer token", http.StatusUnauthorized)
 		return
@@ -166,12 +178,12 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if time.Now().After(entry.expires) {
-		http.Error(w, "tranfer token expired", http.StatusUnauthorized)
+		r.fail(w, "transfer token expired", http.StatusUnauthorized)
 		return
 	}
 
 	if req.ContentLength != entry.offer.Size {
-		http.Error(w, "content length mismatch", http.StatusBadRequest)
+		r.fail(w, "content length mismatch", http.StatusBadRequest)
 		return
 	}
 
@@ -182,13 +194,13 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 
 	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
-		http.Error(w, "failed to create destination file", http.StatusInternalServerError)
+		r.fail(w, "failed to create destination file", http.StatusInternalServerError)
 		return
 	}
 
-	commited := false
+	committed := false
 	defer func() {
-		if !commited {
+		if !committed {
 			_ = f.Close()
 			_ = os.Remove(partPath)
 		}
@@ -199,33 +211,36 @@ func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 
 	written, err := io.Copy(f, tee)
 	if err != nil {
-		http.Error(w, "upload stream failed", http.StatusBadRequest)
+		r.fail(w, "upload stream failed", http.StatusBadRequest)
 		return
 	}
 
 	if written != entry.offer.Size {
-		http.Error(w, "incomplete upload", http.StatusBadRequest)
+		r.fail(w, "incomplete upload", http.StatusBadRequest)
 		return
 	}
 
 	actualDigest := hex.EncodeToString(hasher.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(actualDigest), []byte(entry.offer.SHA256)) != 1 {
-		http.Error(w, "checksum mismatch", http.StatusUnprocessableEntity)
+		r.fail(w, "checksum mismatch, file discarded", http.StatusUnprocessableEntity)
 		return
 	}
 
 	if err := f.Close(); err != nil {
-		http.Error(w, "failed to finalize file", http.StatusInternalServerError)
+		r.fail(w, "failed to finalize file", http.StatusInternalServerError)
 		return
 	}
 
 	if err := os.Rename(partPath, finalPath); err != nil {
-		http.Error(w, "failed to save file", http.StatusInternalServerError)
+		r.fail(w, "failed to save file", http.StatusInternalServerError)
 		return
 	}
-	commited = true
+	committed = true
 
 	w.WriteHeader(http.StatusOK)
+	if r.OnSaved != nil {
+		r.OnSaved(finalPath, written)
+	}
 }
 
 func (r *Receiver) Serve(ctx context.Context, port int, tlsCfg *tls.Config) error {

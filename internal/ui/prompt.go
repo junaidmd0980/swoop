@@ -13,11 +13,10 @@ import (
 
 var stdinReader = bufio.NewReader(os.Stdin)
 
-// ConfirmIncoming prints incoming transfer details and prompts y/N.
 func ConfirmIncoming(offer protocol.TransferOffer, from string) bool {
 	fmt.Printf("\nIncoming transfer from %s:\n", from)
 	fmt.Printf("  File:   %s\n", offer.Filename)
-	fmt.Printf("  Size:   %s (%d bytes)\n", formatBytes(offer.Size), offer.Size)
+	fmt.Printf("  Size:   %s (%d bytes)\n", FormatBytes(offer.Size), offer.Size)
 	fmt.Printf("  SHA256: %s\n", offer.SHA256)
 	fmt.Print("Accept transfer? [y/N]: ")
 
@@ -30,7 +29,6 @@ func ConfirmIncoming(offer protocol.TransferOffer, from string) bool {
 	return ans == "y" || ans == "yes"
 }
 
-// ChoosePeer displays a numbered menu of discovered peers and returns the selected peer.
 func ChoosePeer(peers []protocol.Peer) (protocol.Peer, error) {
 	if len(peers) == 0 {
 		return protocol.Peer{}, errors.New("no peers available")
@@ -59,7 +57,6 @@ func ChoosePeer(peers []protocol.Peer) (protocol.Peer, error) {
 	return peers[choice-1], nil
 }
 
-// AskPIN prompts for and reads a PIN line from stdin.
 func AskPIN() (string, error) {
 	fmt.Print("Enter 6-digit PIN: ")
 	line, err := stdinReader.ReadString('\n')
@@ -74,10 +71,9 @@ func AskPIN() (string, error) {
 	return pin, nil
 }
 
-// PrintProgress uses "\r" to redraw a single-line progress indicator.
 func PrintProgress(done, total int64) {
 	if total <= 0 {
-		fmt.Printf("\rTransferred: %s", formatBytes(done))
+		fmt.Printf("\rTransferred: %s", FormatBytes(done))
 		return
 	}
 
@@ -93,13 +89,13 @@ func PrintProgress(done, total int64) {
 	}
 	bar := strings.Repeat("=", filled) + strings.Repeat(" ", barWidth-filled)
 
-	fmt.Printf("\r[%s] %5.1f%% (%s / %s)", bar, pct, formatBytes(done), formatBytes(total))
+	fmt.Printf("\r[%s] %5.1f%% (%s / %s)", bar, pct, FormatBytes(done), FormatBytes(total))
 	if done >= total {
-		fmt.Println() // Move to next line once complete
+		fmt.Println()
 	}
 }
 
-func formatBytes(b int64) string {
+func FormatBytes(b int64) string {
 	const unit = 1024
 	if b < unit {
 		return fmt.Sprintf("%d B", b)

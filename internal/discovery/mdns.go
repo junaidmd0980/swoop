@@ -3,8 +3,10 @@ package discovery
 import (
 	"encoding/hex"
 	"fmt"
+	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashicorp/mdns"
@@ -13,30 +15,99 @@ import (
 
 const serviceName = "_swoop._tcp"
 
+var skipNames = []string{
+	"vethernet", "virtualbox", "vmware", "wsl", "docker", "hyper-v",
+	"bluetooth", "tailscale", "zerotier", "veth", "tun", "tap",
+}
+
+func ipv4sOf(ifc *net.Interface) []net.IP {
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return nil
+	}
+	var ips []net.IP
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipn.IP.To4()
+		if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		ips = append(ips, ip)
+	}
+	return ips
+}
+
+func usableInterfaces() []*net.Interface {
+	all, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []*net.Interface
+	for i := range all {
+		ifc := all[i]
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 || ifc.Flags&net.FlagMulticast == 0 {
+			continue
+		}
+		name := strings.ToLower(ifc.Name)
+		skip := false
+		for _, s := range skipNames {
+			if strings.Contains(name, s) {
+				skip = true
+				break
+			}
+		}
+		if skip || len(ipv4sOf(&ifc)) == 0 {
+			continue
+		}
+		out = append(out, &ifc)
+	}
+	return out
+}
+
 func Advertise(port int, fingerprint string) (shutdown func(), err error) {
 	if !isValidFingerprint(fingerprint) {
 		return nil, fmt.Errorf("invalid fingerprint: must be 64 hex characters")
 	}
 
 	host, err := os.Hostname()
-	if err != nil {
+	if err != nil || host == "" {
 		host = "swoop-peer"
 	}
-
 	txt := []string{"fp=" + strings.ToLower(fingerprint)}
 
-	service, err := mdns.NewMDNSService(host, serviceName, "", "", port, nil, txt)
-	if err != nil {
-		return nil, fmt.Errorf("create mDNS service: %w", err)
+	ifaces := usableInterfaces()
+	if len(ifaces) == 0 {
+		return nil, fmt.Errorf("no usable network interface found (is Wi-Fi/Ethernet connected?)")
 	}
 
-	server, err := mdns.NewServer(&mdns.Config{Zone: service})
-	if err != nil {
-		return nil, fmt.Errorf("start mDNS server: %w", err)
+	var servers []*mdns.Server
+	var lastErr error
+	for _, ifc := range ifaces {
+		ips := ipv4sOf(ifc)
+		service, err := mdns.NewMDNSService(host, serviceName, "", host+".", port, ips, txt)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		server, err := mdns.NewServer(&mdns.Config{Zone: service, Iface: ifc})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		servers = append(servers, server)
+		// fmt.Printf("mDNS: advertising on %s %v\n", ifc.Name, ips)
+	}
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("start mDNS server: %w", lastErr)
 	}
 
 	return func() {
-		_ = server.Shutdown()
+		for _, s := range servers {
+			_ = s.Shutdown()
+		}
 	}, nil
 }
 
@@ -53,18 +124,15 @@ func DiscoverPeers(timeout time.Duration) ([]protocol.Peer, error) {
 			if !ok {
 				continue
 			}
-
 			ip := extractEntryIP(entry)
 			if ip == "" {
 				continue
 			}
-
 			key := fmt.Sprintf("%s|%s|%d", fp, ip, entry.Port)
 			if _, exists := seen[key]; exists {
 				continue
 			}
 			seen[key] = struct{}{}
-
 			peers = append(peers, protocol.Peer{
 				Name:        cleanInstanceName(entry.Name),
 				IP:          ip,
@@ -74,19 +142,47 @@ func DiscoverPeers(timeout time.Duration) ([]protocol.Peer, error) {
 		}
 	}()
 
-	params := mdns.DefaultParams(serviceName)
-	params.Timeout = timeout
-	params.Entries = entriesCh
-
-	err := mdns.Query(params)
-	close(entriesCh)
-	<-done
-
-	if err != nil {
-		return nil, fmt.Errorf("mDNS query failed: %w", err)
+	ifaces := usableInterfaces()
+	if len(ifaces) == 0 {
+		ifaces = []*net.Interface{nil}
 	}
 
+	errCh := make(chan error, len(ifaces))
+	var wg sync.WaitGroup
+	for _, ifc := range ifaces {
+		wg.Add(1)
+		go func(ifc *net.Interface) {
+			defer wg.Done()
+			params := mdns.DefaultParams(serviceName)
+			params.Timeout = timeout
+			params.Entries = entriesCh
+			params.Interface = ifc
+			params.DisableIPv6 = true
+			params.WantUnicastResponse = true
+			if err := mdns.Query(params); err != nil {
+				errCh <- err
+			}
+		}(ifc)
+	}
+	wg.Wait()
+	close(entriesCh)
+	<-done
+	close(errCh)
+
+	if len(peers) == 0 && len(errCh) == len(ifaces) {
+		return nil, fmt.Errorf("mDNS query failed: %w", <-errCh)
+	}
 	return peers, nil
+}
+
+func extractEntryIP(entry *mdns.ServiceEntry) string {
+	if ip := entry.AddrV4; ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+		return ip.String()
+	}
+	if ip := entry.AddrV6; ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+		return ip.String()
+	}
+	return ""
 }
 
 func parseFingerprint(txtFields []string) (string, bool) {
@@ -109,18 +205,16 @@ func isValidFingerprint(fp string) bool {
 	return err == nil
 }
 
-func extractEntryIP(entry *mdns.ServiceEntry) string {
-	if entry.AddrV4 != nil {
-		return entry.AddrV4.String()
-	}
-	if entry.AddrV6 != nil {
-		return entry.AddrV6.String()
-	}
-	return ""
-}
-
 func cleanInstanceName(fullName string) string {
 	suffix := "." + serviceName + ".local."
 	name := strings.TrimSuffix(fullName, suffix)
 	return strings.TrimSuffix(name, ".")
+}
+
+func LocalIPv4s() []net.IP {
+	var all []net.IP
+	for _, ifc := range usableInterfaces() {
+		all = append(all, ipv4sOf(ifc)...)
+	}
+	return all
 }
