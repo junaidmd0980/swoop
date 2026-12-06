@@ -70,8 +70,6 @@ Swoop receiver ready on port 8443
   Fingerprint: a548d0c24c78c0c73d6174bdcb9d7757cddb1d8addde37fa64a1a1edea004c60
   PIN:         734644
   Manual:      swoop -mode=send -file=<path> -addr=192.168.1.25:8443 -fp=a548d0c2...
-
-mDNS: advertising on Wi-Fi [192.168.1.25]
 ```
 
 When a sender connects, check the details and type `y` to accept:
