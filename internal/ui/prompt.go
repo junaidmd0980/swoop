@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
@@ -14,17 +15,25 @@ import (
 var stdinReader = bufio.NewReader(os.Stdin)
 
 func ConfirmIncoming(offer protocol.TransferOffer, from string) bool {
+	var total int64
+	for _, f := range offer.Files {
+		total += f.Size
+	}
 	fmt.Printf("\nIncoming transfer from %s:\n", from)
-	fmt.Printf("  File:   %s\n", offer.Filename)
-	fmt.Printf("  Size:   %s (%d bytes)\n", FormatBytes(offer.Size), offer.Size)
-	fmt.Printf("  SHA256: %s\n", offer.SHA256)
+	fmt.Printf("  %d file(s), %s total\n", len(offer.Files), FormatBytes(total))
+	for i, f := range offer.Files {
+		if i == 10 {
+			fmt.Printf("  ...and %d more\n", len(offer.Files)-10)
+			break
+		}
+		fmt.Printf("  - %s (%s)\n", f.Path, FormatBytes(f.Size))
+	}
 	fmt.Print("Accept transfer? [y/N]: ")
 
 	line, err := stdinReader.ReadString('\n')
 	if err != nil {
 		return false
 	}
-
 	ans := strings.ToLower(strings.TrimSpace(line))
 	return ans == "y" || ans == "yes"
 }
@@ -71,27 +80,62 @@ func AskPIN() (string, error) {
 	return pin, nil
 }
 
-func PrintProgress(done, total int64) {
-	if total <= 0 {
-		fmt.Printf("\rTransferred: %s", FormatBytes(done))
+var (
+	lineOpen  bool
+	lastDraw  time.Time
+	startTime time.Time
+)
+
+func EndLine() {
+	if lineOpen {
+		fmt.Println()
+		lineOpen = false
+	}
+}
+
+func PrintProgress(p protocol.Progress) {
+	if p.Phase == "hashing" {
+		fmt.Printf("\rPreparing %d/%d  %-40.40s", p.Index, p.Count, p.File)
+		lineOpen = true
+		if p.Index == p.Count {
+			EndLine()
+		}
 		return
 	}
 
-	pct := float64(done) / float64(total) * 100
+	finished := p.Index == p.Count && p.Done >= p.Total
+	if startTime.IsZero() || p.Done == 0 && p.Index == 1 {
+		startTime = time.Now()
+	}
+	if !finished && time.Since(lastDraw) < 100*time.Millisecond {
+		return
+	}
+	lastDraw = time.Now()
+
+	pct := 100.0
+	if p.Total > 0 {
+		pct = float64(p.Done) / float64(p.Total) * 100
+	}
 	if pct > 100 {
 		pct = 100
 	}
-
-	const barWidth = 30
+	const barWidth = 25
 	filled := int(pct / 100 * barWidth)
-	if filled > barWidth {
-		filled = barWidth
-	}
 	bar := strings.Repeat("=", filled) + strings.Repeat(" ", barWidth-filled)
 
-	fmt.Printf("\r[%s] %5.1f%% (%s / %s)", bar, pct, FormatBytes(done), FormatBytes(total))
-	if done >= total {
-		fmt.Println()
+	speed := ""
+	if secs := time.Since(startTime).Seconds(); secs > 0.5 {
+		speed = fmt.Sprintf(" %s/s", FormatBytes(int64(float64(p.Done)/secs)))
+	}
+
+	label := "Sending"
+	if p.Phase == "receiving" {
+		label = "Receiving"
+	}
+	fmt.Printf("\r%s [%s] %5.1f%% (%d/%d)%s  %-24.24s", label, bar, pct, p.Index, p.Count, speed, p.File)
+	lineOpen = true
+	if finished {
+		EndLine()
 	}
 }
 

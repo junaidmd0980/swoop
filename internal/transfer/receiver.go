@@ -10,8 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,21 +25,29 @@ import (
 
 type ConsentFunc func(offer protocol.TransferOffer, remoteAddr string) bool
 
-type pending struct {
-	offer   protocol.TransferOffer
-	expires time.Time
+type session struct {
+	offer     protocol.TransferOffer
+	staging   string
+	finalTop  map[string]string
+	expires   time.Time
+	done      []bool
+	busy      []bool
+	remaining int
+	total     int64
+	doneBytes int64
 }
 
 type Receiver struct {
-	outDir   string
-	pin      string
-	consent  ConsentFunc
-	limiter  *RateLimiter
-	OnSaved  func(path string, size int64)
-	OnFailed func(reason string)
+	outDir     string
+	pin        string
+	consent    ConsentFunc
+	limiter    *RateLimiter
+	OnSaved    func(path string, size int64)
+	OnFailed   func(reason string)
+	OnProgress func(protocol.Progress)
 
 	mu     sync.Mutex
-	tokens map[string]pending
+	tokens map[string]*session
 }
 
 func NewReceiver(outDir, pin string, consent ConsentFunc) *Receiver {
@@ -44,7 +56,7 @@ func NewReceiver(outDir, pin string, consent ConsentFunc) *Receiver {
 		pin:     pin,
 		consent: consent,
 		limiter: NewRateLimiter(5, time.Minute),
-		tokens:  make(map[string]pending),
+		tokens:  make(map[string]*session),
 	}
 }
 
@@ -65,17 +77,13 @@ func (r *Receiver) fail(w http.ResponseWriter, msg string, code int) {
 func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 	ip := ExtractIP(req.RemoteAddr)
 	if !r.limiter.Allow(ip) {
-		writeJSON(w, http.StatusTooManyRequests, protocol.OfferResponse{
-			Error: "too many attempts",
-		})
+		writeJSON(w, http.StatusTooManyRequests, protocol.OfferResponse{Error: "too many attempts"})
 		return
 	}
 
-	req.Body = http.MaxBytesReader(w, req.Body, 1<<20)
+	req.Body = http.MaxBytesReader(w, req.Body, 16<<20)
 	var offer protocol.TransferOffer
-	decoder := json.NewDecoder(req.Body)
-	err := decoder.Decode(&offer)
-	if err != nil {
+	if err := json.NewDecoder(req.Body).Decode(&offer); err != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.OfferResponse{
 			Error: "invalid JSON",
 		})
@@ -105,18 +113,10 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	cleanName, err := SanitizeFilename(offer.Filename)
+	total, err := ValidateOffer(offer)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, protocol.OfferResponse{
 			Error: err.Error(),
-		})
-		return
-	}
-	offer.Filename = cleanName
-
-	if offer.Size < 0 {
-		writeJSON(w, http.StatusBadRequest, protocol.OfferResponse{
-			Error: "invalid file size",
 		})
 		return
 	}
@@ -124,14 +124,30 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 	if r.consent != nil && !r.consent(offer, req.RemoteAddr) {
 		fmt.Println("Transfer rejected.")
 		writeJSON(w, http.StatusOK, protocol.OfferResponse{
-			Accepted: false,
-			Error:    "transfer rejected by user",
+			Accepted: false, Error: "transfer rejected by user",
 		})
 		return
 	}
 
+	staging, err := os.MkdirTemp(r.outDir, ".swoop-")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, protocol.OfferResponse{
+			Error: "cannot create temp folder",
+		})
+		return
+	}
+
+	finalTop := map[string]string{}
+	for _, f := range offer.Files {
+		top := strings.Split(f.Path, "/")[0]
+		if _, ok := finalTop[top]; !ok {
+			finalTop[top] = UniquePath(r.outDir, top)
+		}
+	}
+
 	token, err := crypto.GenerateToken()
 	if err != nil {
+		_ = os.RemoveAll(staging)
 		writeJSON(w, http.StatusInternalServerError, protocol.OfferResponse{
 			Error: "failed to generate token",
 		})
@@ -142,12 +158,19 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	for k, v := range r.tokens {
 		if now.After(v.expires) {
+			_ = os.RemoveAll(v.staging)
 			delete(r.tokens, k)
 		}
 	}
-	r.tokens[token] = pending{
-		offer:   offer,
-		expires: now.Add(60 * time.Second),
+	r.tokens[token] = &session{
+		offer:     offer,
+		staging:   staging,
+		finalTop:  finalTop,
+		expires:   now.Add(60 * time.Second),
+		done:      make([]bool, len(offer.Files)),
+		busy:      make([]bool, len(offer.Files)),
+		remaining: len(offer.Files),
+		total:     total,
 	}
 	r.mu.Unlock()
 
@@ -160,92 +183,112 @@ func (r *Receiver) handleOffer(w http.ResponseWriter, req *http.Request) {
 
 func (r *Receiver) handleUpload(w http.ResponseWriter, req *http.Request) {
 	token := req.Header.Get("X-Transfer-Token")
-	if token == "" {
-		http.Error(w, "missing transfer token", http.StatusUnauthorized)
+	i, convErr := strconv.Atoi(req.URL.Query().Get("i"))
+
+	r.mu.Lock()
+	s, ok := r.tokens[token]
+	valid := ok && time.Now().Before(s.expires) &&
+		convErr == nil && i >= 0 && i < len(s.offer.Files) && !s.done[i] && !s.busy[i]
+	var before int64
+	if valid {
+		s.busy[i] = true
+		before = s.doneBytes
+	}
+	r.mu.Unlock()
+	if !valid {
+		http.Error(w, "invalid, expired or repeated upload", http.StatusUnauthorized)
+		return
+	}
+
+	entry := s.offer.Files[i]
+	if req.ContentLength != entry.Size {
+		r.abort(w, token, "content length mismatch", http.StatusBadRequest)
+		return
+	}
+	req.Body = http.MaxBytesReader(w, req.Body, entry.Size)
+
+	target := filepath.Join(s.staging, filepath.FromSlash(entry.Path))
+	rel, err := filepath.Rel(s.staging, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		r.abort(w, token, "unsafe path", http.StatusBadRequest)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		r.abort(w, token, "cannot create folder", http.StatusInternalServerError)
+		return
+	}
+
+	part := target + ".part"
+	f, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		r.abort(w, token, "cannot create file", http.StatusInternalServerError)
+		return
+	}
+
+	hasher := sha256.New()
+
+	var src io.Reader = req.Body
+	report := func(done int64) {
+		if r.OnProgress != nil {
+			r.OnProgress(protocol.Progress{
+				Phase: "receiving", File: entry.Path,
+				Index: i + 1, Count: len(s.offer.Files),
+				Done: before + done, Total: s.total,
+			})
+		}
+	}
+	if entry.Size > 0 {
+		src = NewProgressReader(req.Body, entry.Size, func(done, _ int64) { report(done) })
+	} else {
+		report(0)
+	}
+
+	written, err := io.Copy(f, io.TeeReader(src, hasher))
+	closeErr := f.Close()
+	if err != nil || closeErr != nil || written != entry.Size {
+		r.abort(w, token, "incomplete upload: "+entry.Path, http.StatusBadRequest)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(hex.EncodeToString(hasher.Sum(nil))), []byte(entry.SHA256)) != 1 {
+		r.abort(w, token, "checksum mismatch: "+entry.Path, http.StatusUnprocessableEntity)
+		return
+	}
+	if err := os.Rename(part, target); err != nil {
+		r.abort(w, token, "cannot save file", http.StatusInternalServerError)
 		return
 	}
 
 	r.mu.Lock()
-	entry, ok := r.tokens[token]
-	if ok {
+	s.done[i] = true
+	s.busy[i] = false
+	s.remaining--
+	s.doneBytes += entry.Size
+	s.expires = time.Now().Add(60 * time.Second)
+	finished := s.remaining == 0
+	if finished {
 		delete(r.tokens, token)
 	}
 	r.mu.Unlock()
 
-	if !ok {
-		http.Error(w, "invalid or already used token", http.StatusUnauthorized)
+	if !finished {
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	if time.Now().After(entry.expires) {
-		r.fail(w, "transfer token expired", http.StatusUnauthorized)
-		return
-	}
-
-	if req.ContentLength != entry.offer.Size {
-		r.fail(w, "content length mismatch", http.StatusBadRequest)
-		return
-	}
-
-	req.Body = http.MaxBytesReader(w, req.Body, entry.offer.Size)
-
-	finalPath := UniquePath(r.outDir, entry.offer.Filename)
-	partPath := finalPath + ".part"
-
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	names, err := r.finalize(s)
 	if err != nil {
-		r.fail(w, "failed to create destination file", http.StatusInternalServerError)
+		_ = os.RemoveAll(s.staging)
+		r.fail(w, "cannot move files into place", http.StatusInternalServerError)
 		return
 	}
-
-	committed := false
-	defer func() {
-		if !committed {
-			_ = f.Close()
-			_ = os.Remove(partPath)
-		}
-	}()
-
-	hasher := sha256.New()
-	tee := io.TeeReader(req.Body, hasher)
-
-	written, err := io.Copy(f, tee)
-	if err != nil {
-		r.fail(w, "upload stream failed", http.StatusBadRequest)
-		return
-	}
-
-	if written != entry.offer.Size {
-		r.fail(w, "incomplete upload", http.StatusBadRequest)
-		return
-	}
-
-	actualDigest := hex.EncodeToString(hasher.Sum(nil))
-	if subtle.ConstantTimeCompare([]byte(actualDigest), []byte(entry.offer.SHA256)) != 1 {
-		r.fail(w, "checksum mismatch, file discarded", http.StatusUnprocessableEntity)
-		return
-	}
-
-	if err := f.Close(); err != nil {
-		r.fail(w, "failed to finalize file", http.StatusInternalServerError)
-		return
-	}
-
-	if err := os.Rename(partPath, finalPath); err != nil {
-		r.fail(w, "failed to save file", http.StatusInternalServerError)
-		return
-	}
-	committed = true
-
 	w.WriteHeader(http.StatusOK)
 	if r.OnSaved != nil {
-		r.OnSaved(finalPath, written)
+		r.OnSaved(names, s.total)
 	}
 }
 
-func (r *Receiver) Serve(ctx context.Context, port int, tlsCfg *tls.Config) error {
+func (r *Receiver) Serve(ctx context.Context, ln net.Listener, tlsCfg *tls.Config) error {
 	srv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", port),
 		Handler:           r.Handler(),
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -254,7 +297,7 @@ func (r *Receiver) Serve(ctx context.Context, port int, tlsCfg *tls.Config) erro
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)
@@ -274,4 +317,27 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (r *Receiver) abort(w http.ResponseWriter, token, msg string, code int) {
+	r.mu.Lock()
+	s, ok := r.tokens[token]
+	delete(r.tokens, token)
+	r.mu.Unlock()
+	if ok {
+		_ = os.RemoveAll(s.staging)
+	}
+	r.fail(w, msg, code)
+}
+
+func (r *Receiver) finalize(s *session) (string, error) {
+	var names []string
+	for top, final := range s.finalTop {
+		if err := os.Rename(filepath.Join(s.staging, top), final); err != nil {
+			return "", err
+		}
+		names = append(names, filepath.Base(final))
+	}
+	_ = os.Remove(s.staging)
+	return strings.Join(names, ", "), nil
 }

@@ -12,6 +12,7 @@ func HashFile(path string) (digest string, size int64, err error) {
 	if err != nil {
 		return "", 0, err
 	}
+	defer file.Close()
 
 	hasher := sha256.New()
 	size, err = io.Copy(hasher, file)

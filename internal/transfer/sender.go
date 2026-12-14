@@ -12,45 +12,152 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/junaidmd0980/swoop/internal/crypto"
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
+
+type sendItem struct {
+	entry protocol.FileEntry
+	local string
+}
+
+func buildManifest(paths []string) ([]sendItem, error) {
+	var items []sendItem
+	topNames := map[string]string{}
+
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return nil, err
+		}
+		base := filepath.Base(abs)
+		if base == "." || base == string(filepath.Separator) || strings.HasSuffix(base, ":\\") {
+			return nil, fmt.Errorf("cannot send %q (choose a file or a named folder)", p)
+		}
+		if prev, dup := topNames[strings.ToLower(base)]; dup {
+			return nil, fmt.Errorf("two items are both named %q (%s and %s)", base, prev, abs)
+		}
+		topNames[strings.ToLower(base)] = abs
+
+		info, err := os.Lstat(abs)
+		if err != nil {
+			return nil, err
+		}
+
+		if !info.IsDir() {
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%s is not a regular file", abs)
+			}
+			items = append(items, sendItem{protocol.FileEntry{Path: base, Size: info.Size()}, abs})
+			continue
+		}
+
+		parent := filepath.Dir(abs)
+		err = filepath.WalkDir(abs, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(parent, path)
+			if err != nil {
+				return err
+			}
+			rel = filepath.ToSlash(rel)
+			if !d.Type().IsRegular() {
+				fmt.Printf("skipping %s (not a regular file)\n", rel)
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			items = append(items, sendItem{protocol.FileEntry{Path: rel, Size: fi.Size()}, path})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(items) == 0 {
+		return nil, errors.New("nothing to send (no files found)")
+	}
+	return items, nil
+}
+
+func uploadOne(ctx context.Context, c *http.Client, base, token string, i int, it sendItem, report func(done int64)) error {
+	f, err := os.Open(it.local)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || fi.Size() != it.entry.Size {
+		return fmt.Errorf("%s changed while sending", it.entry.Path)
+	}
+
+	var body io.Reader = http.NoBody
+	if it.entry.Size > 0 {
+		body = NewProgressReader(f, it.entry.Size, func(done, _ int64) { report(done) })
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/upload?i=%d", base, i), body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Transfer-Token", token)
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.ContentLength = it.entry.Size
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", it.entry.Path, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
 
 func Send(
 	ctx context.Context,
 	client *http.Client,
 	peer protocol.Peer,
 	pin string,
-	filePath string,
-	onProgress func(done, total int64),
+	paths []string,
+	onProgress func(protocol.Progress),
 ) error {
-	info, err := os.Stat(filePath)
+	items, err := buildManifest(paths)
 	if err != nil {
-		return fmt.Errorf("stat file: %w", err)
-	}
-	if info.IsDir() {
-		return errors.New("cannot send a directory")
+		return err
 	}
 
-	f, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("open file: %w", err)
-	}
-	defer f.Close()
-
-	hasher := sha256.New()
-	if _, err := io.Copy(hasher, f); err != nil {
-		return fmt.Errorf("hash file: %w", err)
-	}
-	digest := hex.EncodeToString(hasher.Sum(nil))
-
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("seek file: %w", err)
+	var total int64
+	for i := range items {
+		onProgress(protocol.Progress{
+			Phase: "hashing", File: items[i].entry.Path,
+			Index: i + 1, Count: len(items),
+		})
+		digest, size, err := crypto.HashFile(items[i].local)
+		if err != nil {
+			return fmt.Errorf("hash %s: %w", items[i].entry.Path, err)
+		}
+		if size != items[i].entry.Size {
+			return fmt.Errorf("%s changed while preparing", items[i].entry.Path)
+		}
+		items[i].entry.SHA256 = digest
+		total += size
 	}
 
 	addr := net.JoinHostPort(peer.IP, fmt.Sprintf("%d", peer.Port))
@@ -80,11 +187,11 @@ func Send(
 		return fmt.Errorf("dial peer: %w", err)
 	}
 	tlsConn := rawConn.(*tls.Conn)
+	defer tlsConn.Close()
 
 	cs := tlsConn.ConnectionState()
 	ekm, err := cs.ExportKeyingMaterial("file-transfer-pin", nil, 32)
 	if err != nil {
-		_ = tlsConn.Close()
 		return fmt.Errorf("export keying material: %w", err)
 	}
 
@@ -101,11 +208,11 @@ func Send(
 			},
 		},
 	}
+	defer pinnedClient.CloseIdleConnections()
 
-	offer := protocol.TransferOffer{
-		Filename: filepath.Base(filePath),
-		Size:     info.Size(),
-		SHA256:   digest,
+	offer := protocol.TransferOffer{Version: 2}
+	for _, it := range items {
+		offer.Files = append(offer.Files, it.entry)
 	}
 	offer.Proof = crypto.ComputeProof(pin, ekm, offer)
 
@@ -130,7 +237,6 @@ func Send(
 	if err := json.NewDecoder(offerResp.Body).Decode(&approval); err != nil {
 		return fmt.Errorf("decode offer response: %w", err)
 	}
-
 	if offerResp.StatusCode != http.StatusOK || !approval.Accepted {
 		if approval.Error != "" {
 			return fmt.Errorf("offer rejected: %s", approval.Error)
@@ -138,25 +244,23 @@ func Send(
 		return fmt.Errorf("offer rejected (status %d)", offerResp.StatusCode)
 	}
 
-	progressBody := NewProgressReader(f, info.Size(), onProgress)
-	uploadReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/upload", progressBody)
-	if err != nil {
-		return fmt.Errorf("build upload request: %w", err)
+	var sentBefore int64
+	for i, it := range items {
+		it, i, before := it, i, sentBefore
+		report := func(done int64) {
+			onProgress(protocol.Progress{
+				Phase: "sending", File: it.entry.Path,
+				Index: i + 1, Count: len(items),
+				Done: before + done, Total: total,
+			})
+		}
+		if it.entry.Size == 0 {
+			report(0)
+		}
+		if err := uploadOne(ctx, pinnedClient, baseURL, approval.Token, i, it, report); err != nil {
+			return fmt.Errorf("upload failed: %w", err)
+		}
+		sentBefore += it.entry.Size
 	}
-	uploadReq.Header.Set("X-Transfer-Token", approval.Token)
-	uploadReq.Header.Set("Content-Type", "application/octet-stream")
-	uploadReq.ContentLength = info.Size()
-
-	uploadResp, err := pinnedClient.Do(uploadReq)
-	if err != nil {
-		return fmt.Errorf("upload file: %w", err)
-	}
-	defer uploadResp.Body.Close()
-
-	if uploadResp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(uploadResp.Body, 4096))
-		return fmt.Errorf("upload failed (status %d): %s", uploadResp.StatusCode, string(msg))
-	}
-
 	return nil
 }

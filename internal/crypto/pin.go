@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
-	"strconv"
 
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
@@ -30,16 +29,29 @@ func GenerateToken() (string, error) {
 	return hex.EncodeToString(randBytes), nil
 }
 
+func ManifestDigest(o protocol.TransferOffer) []byte {
+	hasher := sha256.New()
+	fmt.Fprintf(hasher, "v%d\n", o.Version)
+	for _, f := range o.Files {
+		fmt.Fprintf(hasher, "%d:%s|%d|%s\n", len(f.Path), f.Path, f.Size, f.SHA256)
+	}
+	return hasher.Sum(nil)
+}
+
 func ComputeProof(pin string, ekm []byte, offer protocol.TransferOffer) string {
 	mac := hmac.New(sha256.New, []byte(pin))
 	mac.Write(ekm)
-	mac.Write([]byte(offer.Filename))
-	mac.Write([]byte(strconv.FormatInt(offer.Size, 10)))
-	mac.Write([]byte(offer.SHA256))
+	mac.Write(ManifestDigest(offer))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func VerifyProof(pin string, ekm []byte, offer protocol.TransferOffer, expectedProof string) bool {
-	actual := ComputeProof(pin, ekm, offer)
-	return hmac.Equal([]byte(actual), []byte(expectedProof))
+func VerifyProof(pin string, ekm []byte, offer protocol.TransferOffer, proof string) bool {
+	got, err := hex.DecodeString(proof)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(pin))
+	mac.Write(ekm)
+	mac.Write(ManifestDigest(offer))
+	return hmac.Equal(got, mac.Sum(nil))
 }

@@ -98,7 +98,6 @@ func Advertise(port int, fingerprint string) (shutdown func(), err error) {
 			continue
 		}
 		servers = append(servers, server)
-		// fmt.Printf("mDNS: advertising on %s %v\n", ifc.Name, ips)
 	}
 	if len(servers) == 0 {
 		return nil, fmt.Errorf("start mDNS server: %w", lastErr)
