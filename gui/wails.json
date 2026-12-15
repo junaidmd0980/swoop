@@ -1,0 +1,16 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "Swoop",
+  "outputfilename": "swoop",
+  "frontend:install": "npm install",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": {
+    "name": "Mohammad Junaid",
+    "email": "junaidmd0980@gmail.com"
+  },
+  "info": {
+    "productVersion": "0.2.0"
+  }
+}

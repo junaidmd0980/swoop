@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode"
 
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
@@ -71,4 +72,18 @@ func ValidateOffer(o protocol.TransferOffer) (int64, error) {
 		total += f.Size
 	}
 	return total, nil
+}
+
+func cleanSender(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > 40 {
+		s = string(r[:40])
+	}
+	return s
 }

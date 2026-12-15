@@ -67,7 +67,7 @@ func usableInterfaces() []*net.Interface {
 	return out
 }
 
-func Advertise(port int, fingerprint string) (shutdown func(), err error) {
+func Advertise(name string, port int, fingerprint string) (shutdown func(), err error) {
 	if !isValidFingerprint(fingerprint) {
 		return nil, fmt.Errorf("invalid fingerprint: must be 64 hex characters")
 	}
@@ -76,7 +76,10 @@ func Advertise(port int, fingerprint string) (shutdown func(), err error) {
 	if err != nil || host == "" {
 		host = "swoop-peer"
 	}
-	txt := []string{"fp=" + strings.ToLower(fingerprint)}
+	if strings.TrimSpace(name) == "" {
+		name = host
+	}
+	txt := []string{"fp=" + strings.ToLower(fingerprint), "name=" + name}
 
 	ifaces := usableInterfaces()
 	if len(ifaces) == 0 {
@@ -132,8 +135,12 @@ func DiscoverPeers(timeout time.Duration) ([]protocol.Peer, error) {
 				continue
 			}
 			seen[key] = struct{}{}
+			name := parseName(entry.InfoFields)
+			if name == "" {
+				name = cleanInstanceName(entry.Name)
+			}
 			peers = append(peers, protocol.Peer{
-				Name:        cleanInstanceName(entry.Name),
+				Name:        name,
 				IP:          ip,
 				Port:        entry.Port,
 				FingerPrint: fp,
@@ -216,4 +223,25 @@ func LocalIPv4s() []net.IP {
 		all = append(all, ipv4sOf(ifc)...)
 	}
 	return all
+}
+
+func parseName(txt []string) string {
+	for _, f := range txt {
+		if v, ok := strings.CutPrefix(f, "name="); ok {
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func Adapters() []string {
+	var out []string
+	for _, ifc := range usableInterfaces() {
+		for _, ip := range ipv4sOf(ifc) {
+			out = append(out, fmt.Sprintf("%s (%s)", ifc.Name, ip))
+		}
+	}
+	return out
 }

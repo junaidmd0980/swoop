@@ -23,9 +23,15 @@ import (
 	"github.com/junaidmd0980/swoop/internal/protocol"
 )
 
+var DeviceName string
+
 type sendItem struct {
 	entry protocol.FileEntry
 	local string
+}
+
+type SendResult struct {
+	ReceiverName string
 }
 
 func buildManifest(paths []string) ([]sendItem, error) {
@@ -137,6 +143,7 @@ func Send(
 	pin string,
 	paths []string,
 	onProgress func(protocol.Progress),
+	res *SendResult,
 ) error {
 	items, err := buildManifest(paths)
 	if err != nil {
@@ -210,7 +217,11 @@ func Send(
 	}
 	defer pinnedClient.CloseIdleConnections()
 
-	offer := protocol.TransferOffer{Version: 2}
+	host := DeviceName
+	if host == "" {
+		host, _ = os.Hostname()
+	}
+	offer := protocol.TransferOffer{Version: 2, Sender: host}
 	for _, it := range items {
 		offer.Files = append(offer.Files, it.entry)
 	}
@@ -236,6 +247,9 @@ func Send(
 	var approval protocol.OfferResponse
 	if err := json.NewDecoder(offerResp.Body).Decode(&approval); err != nil {
 		return fmt.Errorf("decode offer response: %w", err)
+	}
+	if res != nil {
+		res.ReceiverName = approval.Name
 	}
 	if offerResp.StatusCode != http.StatusOK || !approval.Accepted {
 		if approval.Error != "" {
@@ -263,4 +277,15 @@ func Send(
 		sentBefore += it.entry.Size
 	}
 	return nil
+}
+
+func Preview(paths []string) (count int, total int64, err error) {
+	items, err := buildManifest(paths)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, it := range items {
+		total += it.entry.Size
+	}
+	return len(items), total, nil
 }

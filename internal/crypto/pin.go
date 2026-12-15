@@ -32,6 +32,7 @@ func GenerateToken() (string, error) {
 func ManifestDigest(o protocol.TransferOffer) []byte {
 	hasher := sha256.New()
 	fmt.Fprintf(hasher, "v%d\n", o.Version)
+	fmt.Fprintf(hasher, "s%d:%s\n", len(o.Sender), o.Sender)
 	for _, f := range o.Files {
 		fmt.Fprintf(hasher, "%d:%s|%d|%s\n", len(f.Path), f.Path, f.Size, f.SHA256)
 	}

@@ -36,7 +36,7 @@ func main() {
 		return
 	}
 
-	ui.EndLine() // finish a half-drawn progress bar before printing anything else
+	ui.EndLine()
 	if cancelled || errors.Is(err, context.Canceled) {
 		fmt.Fprintln(os.Stderr, "Cancelled.")
 		os.Exit(130)
@@ -108,7 +108,8 @@ func runReceive(parent context.Context, port int, outDir string, keepOpen bool) 
 	}
 	fmt.Println()
 
-	shutdownMDNS, err := discovery.Advertise(port, fingerprint)
+	host, _ := os.Hostname()
+	shutdownMDNS, err := discovery.Advertise(host, port, fingerprint)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: mDNS disabled (%v); use -addr and -fp to connect\n", err)
 	} else {
@@ -132,12 +133,15 @@ func runReceive(parent context.Context, port int, outDir string, keepOpen bool) 
 		fmt.Printf("\n[FAILED] Transfer failed: %s\n", reason)
 		fmt.Println("Still waiting for a transfer... (Ctrl+C to quit)")
 	}
+	receiver.OnLog = func(m string) {
+		ui.EndLine()
+		fmt.Println(m)
+	}
 
 	return receiver.Serve(ctx, ln, tlsCfg)
 }
 
 func runSend(ctx context.Context, paths []string, addr, fp string, timeout time.Duration) error {
-	// Check everything that can be checked BEFORE scanning or asking for a PIN.
 	if len(paths) == 0 {
 		return errors.New("nothing to send: pass files or folders, e.g. swoop -mode=send C:\\Photos notes.txt")
 	}
@@ -197,7 +201,7 @@ func runSend(ctx context.Context, paths []string, addr, fp string, timeout time.
 	client := crypto.NewPinnedHTTPClient(peer.FingerPrint)
 
 	fmt.Printf("Sending %d item(s) to %s (%s:%d)...\n", len(paths), peer.Name, peer.IP, peer.Port)
-	if err := transfer.Send(ctx, client, peer, pin, paths, ui.PrintProgress); err != nil {
+	if err := transfer.Send(ctx, client, peer, pin, paths, ui.PrintProgress, nil); err != nil {
 		return err
 	}
 
